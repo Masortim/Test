@@ -110,6 +110,7 @@ jobs:
           Copy-Item -Recurse -Force dist/PortableLauncher portablizer/resources/portable_launcher
 
       - name: Build EXE
+        id: build_exe
         run: pyinstaller --noconfirm --clean portablizer.spec
 
       - name: Verify embedded D3DCompiler 47 resources
@@ -1313,7 +1314,13 @@ jobs:
       - name: Show artifact
         run: dir dist
 
+      # Публикуем собранный exe, пока он успешно собран, даже если дальше
+      # упадёт нестабильный smoke (например, browser-login OpenCode зависит от
+      # живого приложения и Edge и иногда не успевает зафиксировать handoff).
+      # Иначе валидная сборка терялась целиком: ни артефакта, ни exe в ветке.
+      # Сам прогон всё равно завершится ошибкой упавшего smoke — отказ виден.
       - name: Upload artifact
+        if: ${{ !cancelled() && steps.build_exe.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: Portablizer-windows-x64
@@ -1325,7 +1332,7 @@ jobs:
       # окружений. Поэтому дополнительно кладём собранный exe прямо в ветку,
       # чтобы его можно было получить обычным git pull.
       - name: Commit built EXE back to branch
-        if: startsWith(github.ref, 'refs/heads/arena/')
+        if: ${{ !cancelled() && startsWith(github.ref, 'refs/heads/arena/') && steps.build_exe.outcome == 'success' }}
         shell: bash
         run: |
           set -e

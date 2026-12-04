@@ -209,6 +209,8 @@ class UpdateSettingsTests(unittest.TestCase):
         self.assertEqual(data["update"]["engine"], "nsis")
         self.assertTrue(data["update"]["download_is_consent"])
         self.assertTrue(data["update"]["staged"])
+        self.assertTrue(data["update"]["prefer_unpack"],
+                        "сборщик пишет OpenCode обновление распаковкой")
 
     def test_refresh_keeps_update_block(self):
         cfg = launcher_mod.config_from_dict(dict(
@@ -1579,9 +1581,22 @@ class UnpackedUpdateTests(unittest.TestCase):
                 self.root, OPENCODE_CFG, self.installer,
                 runner=runner or fake_installer({}, code=2))
 
-    def test_failed_installer_is_replaced_by_unpacking(self):
-        result = self.apply()
+    def test_opencode_updates_by_unpacking_without_running_the_installer(self):
+        """OpenCode: установщик не запускается вовсе — сразу распаковка.
+
+        Именно это убирает ошибку «Установщик не положил программу в папку:
+        NSIS: код 2»: код установщика не выполняется, значит и Quit с кодом 2
+        (приложение занято, второй экземпляр, прежний деинсталлятор) невозможен.
+        """
+        calls = []
+
+        def runner(command, env, cwd, timeout):
+            calls.append(command)
+            return 2
+
+        result = self.apply(runner=runner)
         self.assertTrue(result.ok, result.message)
+        self.assertEqual(calls, [], "NSIS-установщик OpenCode не запускается")
         app = self.root / "App"
         self.assertEqual((app / "OpenCode.exe").read_text(), "new-app")
         self.assertTrue((app / "resources" / "app.asar").is_file())
@@ -1590,11 +1605,33 @@ class UnpackedUpdateTests(unittest.TestCase):
         self.assertIn("распакована", result.message)
         log = (self.root / "PortableData" / "launcher-update.log").read_text(
             encoding="utf-8")
-        self.assertIn("no usable result (code 2)", log)
+        self.assertNotIn("no usable result", log)
+        self.assertNotIn("running:", log, "установщик не запускался")
+        self.assertIn("updates by unpacking", log)
         self.assertIn("was unpacked from the installer without running it", log)
         # По журналу видно, КАКАЯ сборка лончера работала: старые сборки эту
         # строку не пишут, и «не сработало» перестаёт быть догадкой.
         self.assertIn("launcher build: " + exe_launcher.LAUNCHER_BUILD, log)
+
+    def test_installer_fallback_still_unpacks_when_extraction_is_off(self):
+        """Запасной путь: если распаковка не основной режим, установщик
+        пробует поставить, и при коде 2 программа всё равно достаётся
+        распаковкой (поведение для программ без профиля prefer_unpack)."""
+        cfg = dict(OPENCODE_CFG, update={"prefer_unpack": False})
+        with mock.patch.object(exe_launcher, "update_extractors",
+                               return_value=[_extractor()]), \
+             mock.patch.object(exe_launcher, "_run_extractor",
+                               fake_unpacker(lambda a, t: dict(NEW_OPENCODE))):
+            result = exe_launcher.apply_update(
+                self.root, cfg, self.installer,
+                runner=fake_installer({}, code=2))
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual((self.root / "App" / "OpenCode.exe").read_text(),
+                         "new-app")
+        log = (self.root / "PortableData" / "launcher-update.log").read_text(
+            encoding="utf-8")
+        self.assertIn("no usable result (code 2)", log)
+        self.assertIn("was unpacked from the installer without running it", log)
 
     def test_container_service_folders_are_not_copied(self):
         unpacker = fake_unpacker(lambda archive, target: {
@@ -1675,7 +1712,7 @@ class UnpackedUpdateTests(unittest.TestCase):
         self.assertEqual(commands, [], "установщик второй раз не запускается")
         log = (self.root / "PortableData" / "launcher-update.log").read_text(
             encoding="utf-8")
-        self.assertIn("failed here before", log)
+        self.assertIn("updates by unpacking", log)
 
     def test_remembered_strategy_is_retried_after_a_month(self):
         """Вендорская установка — штатный путь: раз в месяц пробуем снова."""
@@ -1692,6 +1729,33 @@ class UnpackedUpdateTests(unittest.TestCase):
         exe_launcher.remember_install_mode(self.root, True, engine="msi")
         self.assertFalse(exe_launcher.prefer_unpacked_install(
             self.root, "msi"))
+
+    def test_opencode_profile_prefers_unpack_by_default(self):
+        """OpenCode распаковывается сразу, без памятки о прошлом отказе."""
+        self.assertFalse((self.root / "Updates"
+                          / exe_launcher.INSTALL_MODE_NAME).exists())
+        self.assertTrue(exe_launcher.prefer_unpacked_install(
+            self.root, "nsis", OPENCODE_CFG))
+        self.assertTrue(exe_launcher.update_settings(OPENCODE_CFG)["prefer_unpack"])
+
+    def test_opencode_profile_default_is_not_reset_after_a_month(self):
+        """Профильное предпочтение постоянно: месячный повтор его не сбрасывает
+        (в отличие от памятки install-mode.json)."""
+        exe_launcher.remember_install_mode(self.root, True, engine="nsis")
+        note = self.root / "Updates" / exe_launcher.INSTALL_MODE_NAME
+        old = time.time() - 40 * 86400
+        os.utime(note, (old, old))
+        # Без профиля памятка устарела бы; с профилем OpenCode — всё равно да.
+        self.assertFalse(exe_launcher.prefer_unpacked_install(
+            self.root, "nsis"))
+        self.assertTrue(exe_launcher.prefer_unpacked_install(
+            self.root, "nsis", OPENCODE_CFG))
+
+    def test_explicit_block_can_turn_profile_unpack_off(self):
+        cfg = dict(OPENCODE_CFG, update={"prefer_unpack": False})
+        self.assertFalse(exe_launcher.update_settings(cfg)["prefer_unpack"])
+        self.assertFalse(exe_launcher.prefer_unpacked_install(
+            self.root, "nsis", cfg))
 
     def test_unpacked_update_keeps_the_previous_version_for_rollback(self):
         self.assertTrue(self.apply().ok)
