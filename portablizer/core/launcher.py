@@ -2730,6 +2730,11 @@ UPDATE_PROFILES = (
         "markers": [],
         "installer_names": ["opencode-desktop-win-*.exe", "~nsu*.tmp"],
         "download_is_consent": True,
+        # Обновление OpenCode всегда идёт распаковкой установщика без его
+        # запуска: NSIS electron-builder в портативе завершается кодом 2 и не
+        # кладёт программу в папку. Распаковка (app-64.7z внутри NSIS) этого
+        # не делает и Windows не меняет. См. portable_launcher_entry.
+        "prefer_unpack": True,
     }),
 )
 

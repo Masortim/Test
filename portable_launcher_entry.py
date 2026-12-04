@@ -10299,6 +10299,16 @@ UPDATE_PROFILES = (
         # момент перехвата (у Ollama скачивание идёт в фоне без согласия, там
         # перехват начинается лишь по метке «перезапуск для обновления»).
         "download_is_consent": True,
+        # Обновление OpenCode ВСЕГДА идёт распаковкой, без запуска NSIS.
+        # Установщик electron-builder в портативе ненадёжен: он завершается
+        # кодом 2, если не смог закрыть приложение, увидел второй экземпляр
+        # себя или споткнулся о прежний деинсталлятор в реестре, — и не кладёт
+        # программу в папку (жалоба «Установщик не положил программу в папку:
+        # NSIS: код 2»). Содержимое же (app-64.7z внутри NSIS) детерминированно
+        # достаётся 7-Zip без выполнения кода установщика: ни реестра, ни
+        # ярлыков, ни служб, ни кода 2. Поэтому распаковка — основной путь, а
+        # установщик остаётся лишь запасным, если распаковать не удалось.
+        "prefer_unpack": True,
     }),
 )
 
@@ -10360,6 +10370,10 @@ def update_settings(cfg: Dict[str, Any]) -> Dict[str, Any]:
                            if isinstance(args, list) and args else None),
         "timeout": max(60.0, min(86400.0, timeout)),
         "download_is_consent": download_is_consent,
+        # Основной путь обновления — распаковка без запуска установщика.
+        # Задаётся профилем (OpenCode) или явно блоком ``update``; у прочих
+        # программ False, и обновление идёт установщиком, как раньше.
+        "prefer_unpack": merged.get("prefer_unpack", False) is True,
         # Следить за родным апдейтером можно, если известно, по каким следам
         # его узнать (или само скачивание - уже согласие пользователя).
         "watch": bool(handoff or markers or download_is_consent),
@@ -13676,8 +13690,22 @@ def remember_install_mode(root: Path, prefer_unpack: bool,
         pass
 
 
-def prefer_unpacked_install(root: Path, engine: str) -> bool:
-    """Пора ли ставить новую версию распаковкой, не запуская установщик."""
+def prefer_unpacked_install(root: Path, engine: str,
+                            cfg: "Optional[Dict[str, Any]]" = None) -> bool:
+    """Пора ли ставить новую версию распаковкой, не запуская установщик.
+
+    Есть два источника предпочтения:
+    * профиль программы / явный блок ``update`` (``prefer_unpack: true``) —
+      основной путь для OpenCode: распаковка ВСЕГДА, установщик не запускается
+      вовсе, поэтому «NSIS: код 2» не возникает и Windows не меняется. Это
+      предпочтение постоянное, месячный повтор его не сбрасывает;
+    * памятка ``install-mode.json`` — если установщик однажды отказал, а
+      распаковка сработала. Она временная: раз в месяц установщик пробуется
+      снова (вендорская установка остаётся штатным путём).
+    """
+    if cfg is not None and update_settings(cfg).get("prefer_unpack") is True:
+        # У MSI распаковка даёт внутренности пакета, а не готовую программу.
+        return str(engine).casefold() in ("", "nsis", "inno", "unknown")
     data = install_mode(root)
     if data.get("prefer_unpack") is not True:
         return False
@@ -14778,12 +14806,19 @@ def _apply_update(root: Path, cfg: Dict[str, Any], installer: Path,
     payload: Optional[Path] = None
     failures: "list[str]" = []
     extracted = ""
-    if prefer_unpacked_install(root, engine):
-        # Прошлый раз этот установщик не положил программу в папку, а
-        # распаковка положила. Начинаем с неё: код 2 и следы установщика в
-        # Windows не нужны, если содержимое можно достать без запуска.
-        _update_log(root, "this installer failed here before; unpacking it "
-                          "without running it first")
+    if prefer_unpacked_install(root, engine, cfg):
+        # Либо профиль программы требует распаковку всегда (OpenCode: NSIS в
+        # портативе даёт код 2), либо прошлый раз установщик не положил
+        # программу в папку, а распаковка положила. Начинаем с неё: код 2 и
+        # следы установщика в Windows не нужны, если содержимое можно достать
+        # без запуска.
+        if settings.get("prefer_unpack"):
+            _update_log(root, "this program updates by unpacking; the "
+                              "installer is not run (NSIS code 2 cannot "
+                              "happen and Windows is not changed)")
+        else:
+            _update_log(root, "this installer failed here before; unpacking "
+                              "it without running it first")
         payload, extracted = _adopt_extracted_installer(
             root, cfg, installer, stage, settings, say)
         if payload is not None:
@@ -14969,9 +15004,12 @@ def _apply_update(root: Path, cfg: Dict[str, Any], installer: Path,
                       + (" Прежняя версия сохранена в папке Updates\\backup "
                          "(команда --rollback вернёт её; папку можно удалить, "
                          "чтобы освободить место)." if result.backup else "")
-                      + (f" Установщик не смог поставить программу в папку, "
-                         f"поэтому новая версия распакована из него без "
-                         f"запуска ({extracted}); Windows не менялась."
+                      + ((f" Новая версия распакована из установщика без его "
+                          f"запуска ({extracted}); Windows не менялась."
+                          if settings.get("prefer_unpack") else
+                          f" Установщик не смог поставить программу в папку, "
+                          f"поэтому новая версия распакована из него без "
+                          f"запуска ({extracted}); Windows не менялась.")
                          if extracted else ""))
     _update_log(root, "update finished successfully")
     return result
